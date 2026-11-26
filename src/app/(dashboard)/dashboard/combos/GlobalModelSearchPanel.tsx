@@ -55,6 +55,11 @@ export default function GlobalModelSearchPanel({
   onAddAll,
   t,
 }: Props) {
+  const exactModelId = globalSearchQuery.trim();
+  const exactStep = exactModelId.length <= 300 &&
+    /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}\/[^\s]+$/.test(exactModelId)
+      ? { kind: "model", model: exactModelId, providerId: exactModelId.split("/")[0], weight: 1 }
+      : null;
   return (
     <>
       <SegmentedControl
@@ -123,6 +128,18 @@ export default function GlobalModelSearchPanel({
               </Button>
             )}
           </div>
+
+          {exactStep && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={hasExactModelStepDuplicate(models, exactStep)}
+              onClick={() => onAddOne(exactStep)}
+            >
+              {getI18nOrFallback(t, "builderAddExactModelId", "Add exact model ID")}
+            </Button>
+          )}
 
           {/* Quick Presets */}
           <div className="flex flex-wrap items-center gap-1">

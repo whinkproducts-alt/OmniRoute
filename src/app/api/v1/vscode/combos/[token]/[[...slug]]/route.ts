@@ -50,7 +50,7 @@ async function buildComboCatalog(request: Request) {
 	const response = await getUnifiedModelsResponse(request, {
 		"Content-Type": "application/json",
 		...CORS_HEADERS,
-	});
+	}, { ignoreExposeCombosOnly: true });
 	const body = (await response.json()) as { data?: ComboCatalogEntry[]; [key: string]: unknown };
 
 	if (!response.ok) {

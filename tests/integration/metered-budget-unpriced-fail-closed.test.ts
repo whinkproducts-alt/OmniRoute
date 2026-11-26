@@ -1,5 +1,7 @@
 // tests/integration/metered-budget-unpriced-fail-closed.test.ts
 //
+// Budget pricing preflight refuses an unknown tariff before transport. The
+// existing post-response fail-closed accounting remains a safety net.
 // The per-key dollar budget must not admit a metered model for free just because
 // the model has no pricing row. The chat path charged the budget with
 // meteredBudgetCost(provider, calculateCost(...)): an unpriced model is priced at
@@ -39,18 +41,6 @@ async function keyWithDailyBudget(limitUsd: number) {
   return key;
 }
 
-function openAIStreamWithUsage(model: string, usage: Record<string, number>) {
-  const chunk = (payload: Record<string, unknown>) =>
-    `data: ${JSON.stringify({ id: "chatcmpl_stream", object: "chat.completion.chunk", model, ...payload })}\n\n`;
-  return new Response(
-    chunk({ choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }] }) +
-      chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) +
-      chunk({ choices: [], usage }) +
-      "data: [DONE]\n\n",
-    { status: 200, headers: { "Content-Type": "text/event-stream" } }
-  );
-}
-
 async function errorCode(response: Response): Promise<unknown> {
   const payload = await response.json();
   return payload?.error?.code;
@@ -70,45 +60,27 @@ test.after(async () => {
   await h.cleanup();
 });
 
-test("U1: a completed non-streaming call to an unpriced metered model closes the dollar budget", async () => {
-  await seedConnection("openai", { apiKey: "sk-openai-unpriced" });
-  const key = await keyWithDailyBudget(1);
-  h.installRecordingFetch(() => h.buildOpenAIResponse("ok", UNPRICED_MODEL_ID, BIG_USAGE));
+for (const stream of [false, true]) {
+  test(`U${stream ? 2 : 1}: an unpriced candidate is refused before transport; the shared budget stays usable`, async () => {
+    await seedConnection("openai", { apiKey: "sk-openai-preflight" });
+    const key = await keyWithDailyBudget(1);
+    h.installRecordingFetch();
 
-  const first = await handleChat(
-    buildRequest({ body: chatBody(UNPRICED_MODEL), authKey: key.key })
-  );
-  assert.equal(first.status, 200, await first.clone().text());
+    const refused = await handleChat(buildRequest({
+      body: chatBody(UNPRICED_MODEL, stream), authKey: key.key,
+    }));
+    assert.equal(refused.status, 503, await refused.clone().text());
+    assert.equal(await errorCode(refused), "MODEL_PRICING_MISSING");
+    assert.deepEqual(h.providersSeen(), [], "unknown-price calls must not be purchased");
+    assert.equal(costRules.checkBudget(key.id).allowed, true);
 
-  const second = await handleChat(
-    buildRequest({ body: chatBody(UNPRICED_MODEL), authKey: key.key })
-  );
-  assert.equal(second.status, 429, await second.clone().text());
-  assert.equal(await errorCode(second), "BUDGET_EXCEEDED");
-  assert.deepEqual(h.providersSeen(), ["openai"], "the refused call must not reach the upstream");
-});
-
-test("U2: a completed streaming call to an unpriced metered model closes the dollar budget", async () => {
-  await seedConnection("openai", { apiKey: "sk-openai-unpriced-stream" });
-  const key = await keyWithDailyBudget(1);
-  h.installRecordingFetch(() => openAIStreamWithUsage(UNPRICED_MODEL_ID, BIG_USAGE));
-
-  const first = await handleChat(
-    buildRequest({ body: chatBody(UNPRICED_MODEL, true), authKey: key.key })
-  );
-  assert.equal(first.status, 200);
-  await first.text();
-
-  // The streaming charge is settled after the stream completes (fire-and-forget).
-  const closed = await h.waitFor(() => costRules.checkBudget(key.id).allowed === false, 5000);
-  assert.ok(closed, "the budget must close once the unpriced stream has completed");
-
-  const second = await handleChat(
-    buildRequest({ body: chatBody(UNPRICED_MODEL, true), authKey: key.key })
-  );
-  assert.equal(second.status, 429, await second.clone().text());
-  assert.deepEqual(h.providersSeen(), ["openai"], "the refused call must not reach the upstream");
-});
+    const priced = await handleChat(buildRequest({
+      body: chatBody(PRICED_MODEL), authKey: key.key,
+    }));
+    assert.equal(priced.status, 200, await priced.clone().text());
+    assert.deepEqual(h.providersSeen(), ["openai"]);
+  });
+}
 
 test("U3: priced traffic under the limit keeps flowing (control)", async () => {
   await seedConnection("openai", { apiKey: "sk-openai-priced" });
@@ -155,3 +127,23 @@ test("U5: a key without a dollar budget is untouched by unpriced usage", async (
   }
   assert.deepEqual(h.providersSeen(), ["openai", "openai"]);
 });
+
+for (const strategy of ["priority", "round-robin"]) {
+  test(`unpriced primary falls through to priced same-provider backup: ${strategy}`, async () => {
+    await seedConnection("openai", { apiKey: "sk-openai-fallback" });
+    const key = await keyWithDailyBudget(1);
+    const name = `pricing-preflight-${strategy}`;
+    await h.combosDb.createCombo({
+      name, strategy, config: { maxRetries: 0, retryDelayMs: 0 },
+      models: [UNPRICED_MODEL, PRICED_MODEL],
+    });
+    h.installRecordingFetch();
+    for (let i = 0; i < 2; i++) {
+      const response = await handleChat(buildRequest({ body: chatBody(name), authKey: key.key }));
+      assert.equal(response.status, 200, await response.clone().text());
+    }
+    assert.ok(h.calls.every((call) => call.model === "gpt-4o-mini"));
+    assert.equal(h.calls.length, 2);
+    assert.equal(costRules.checkBudget(key.id).allowed, true);
+  });
+}
